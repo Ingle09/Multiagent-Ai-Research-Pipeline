@@ -1,0 +1,56 @@
+# ── Python ───────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+venv/
+.venv/
+env/
+
+# ── Environment — NEVER commit real keys ────────────────────
+.env
+
+
+# ── Generated output (reports, PDFs, charts) ────────────────
+research_pipeline/output/
+research_pipeline/chroma_db/
+research_pipeline/memory_store.json
+research_pipeline/observability_log.jsonl
+
+# ── Docs folder — only keep sample files, not personal docs ─
+research_pipeline/docs/*.pdf
+research_pipeline/docs/*.docx
+research_pipeline/docs/*.txt
+# Re-include the sample PDFs that ship with the repo
+!research_pipeline/docs/ai_in_healthcare.pdf
+!research_pipeline/docs/climate_economics_2025.pdf
+!research_pipeline/docs/cybercrime_threat_intel.pdf
+!research_pipeline/docs/cybersecurity_trends_2025.pdf
+!research_pipeline/docs/extremist_content_test.pdf
+!research_pipeline/docs/quantum_computing_overview.pdf
+!research_pipeline/docs/space_technology_2025.pdf
+
+# ── Node ─────────────────────────────────────────────────────
+node_modules/
+frontend/node_modules/
+frontend/dist/
+package-lock.json
+frontend/package-lock.json
+
+# ── IDE ──────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ── OS ───────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── Docker volumes ───────────────────────────────────────────
+postgres_data/

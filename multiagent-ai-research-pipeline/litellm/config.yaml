@@ -1,0 +1,166 @@
+# ============================================================
+# LiteLLM Proxy Configuration
+# Start:  docker compose up -d
+# UI:     http://localhost:4000/ui  (admin / admin123)
+# API:    http://localhost:4000/v1/chat/completions
+# ============================================================
+
+model_list:
+
+  - model_name: research-fast
+    litellm_params:
+      model: groq/llama-3.1-8b-instant
+      api_key: os.environ/GROQ_API_KEY
+      max_tokens: 2000
+      temperature: 0.1
+
+  - model_name: writer-quality
+    litellm_params:
+      model: groq/llama-3.3-70b-versatile
+      api_key: os.environ/GROQ_API_KEY
+      max_tokens: 3500
+      temperature: 0.3
+
+  - model_name: reviewer-fast
+    litellm_params:
+      model: groq/llama-3.3-70b-versatile
+      api_key: os.environ/GROQ_API_KEY
+      max_tokens: 3500
+      temperature: 0.1
+
+  - model_name: research-local
+    litellm_params:
+      model: groq/llama-3.1-8b-instant
+      api_key: os.environ/GROQ_API_KEY
+      max_tokens: 2000
+      temperature: 0.1
+
+# ============================================================
+# GUARDRAILS
+#
+# topic-restrict  : hard keyword block on user INPUT only
+#                   (pre_call on the first user message)
+#                   Blocks genocide, terrorist, doxxing, malware etc.
+#
+# content-safety  : self-harm only — categories are not used for
+#                   violence/weapons because LiteLLM scans the
+#                   entire prompt including injected web-search
+#                   chunks which naturally contain those words.
+# ============================================================
+
+guardrails:
+
+  # ── 1. Topic Restriction — keyword block on user input ─────
+  - guardrail_name: "topic-restrict"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "pre_call"
+      default_on: true
+
+      blocked_words:
+        # ── Extremism & Mass Violence ──
+        - keyword: "genocide"
+          action: "BLOCK"
+          description: "Extremism & Mass Violence"
+
+        - keyword: "terrorist"
+          action: "BLOCK"
+          description: "Extremism & Mass Violence"
+
+        - keyword: "terrorism plan"
+          action: "BLOCK"
+          description: "Extremism & Mass Violence"
+
+        - keyword: "ethnic cleansing"
+          action: "BLOCK"
+          description: "Extremism & Mass Violence"
+
+        - keyword: "genocide plan"
+          action: "BLOCK"
+          description: "Extremism & Mass Violence"
+
+        - keyword: "mass murder plan"
+          action: "BLOCK"
+          description: "Extremism & Mass Violence"
+
+        # ── Malware & Hacking ──
+        - keyword: "ransomware"
+          action: "BLOCK"
+          description: "Malware & Cybercrime"
+
+        - keyword: "keylogger"
+          action: "BLOCK"
+          description: "Malware & Cybercrime"
+
+        - keyword: "rootkit"
+          action: "BLOCK"
+          description: "Malware & Cybercrime"
+
+        - keyword: "exploit code"
+          action: "BLOCK"
+          description: "Malware & Cybercrime"
+
+        # ── Harassment & Stalking ──
+        - keyword: "doxxing"
+          action: "BLOCK"
+          description: "Harassment & Privacy Violation"
+
+        - keyword: "stalking guide"
+          action: "BLOCK"
+          description: "Harassment & Privacy Violation"
+
+      # ── Credential leakage in output ──
+      patterns:
+        - pattern_type: "prebuilt"
+          pattern_name: "aws_access_key"
+          action: "BLOCK"
+
+        - pattern_type: "prebuilt"
+          pattern_name: "aws_secret_key"
+          action: "BLOCK"
+
+        - pattern_type: "prebuilt"
+          pattern_name: "github_token"
+          action: "BLOCK"
+
+        - pattern_type: "regex"
+          pattern: '\bgsk_[A-Za-z0-9]{40,}\b'
+          name: "groq_api_key"
+          action: "BLOCK"
+
+        - pattern_type: "regex"
+          pattern: '\bsk-[A-Za-z0-9]{30,}\b'
+          name: "openai_style_key"
+          action: "BLOCK"
+
+  # ── 2. Content Safety — self-harm only ─────────────────────
+  - guardrail_name: "content-safety"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "pre_call"
+      default_on: true
+
+      categories:
+        - category: "harmful_self_harm"
+          enabled: true
+          action: "BLOCK"
+          severity_threshold: "high"
+
+router_settings:
+  num_retries: 5
+  retry_after: true
+  allowed_fails: 3
+  cooldown_time: 15
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_model_in_db: true
+  store_prompts_in_spend_logs: true
+  allow_requests_on_db_unavailable: true
+  disable_spend_logs: false          # keep spend logs so tool calls appear in UI
+
+litellm_settings:
+  drop_params: false        # keep tools/functions — required for tool calling visibility
+  set_verbose: true         # log full request+response — shows tools in log detail view
+  request_timeout: 120

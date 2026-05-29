@@ -1,0 +1,80 @@
+# ============================================================
+# AI Research Pipeline — Docker Compose
+#
+# Services:
+#   litellm   — LiteLLM Proxy + Admin UI  (port 4000)
+#   postgres  — PostgreSQL for UI auth    (internal only)
+#
+# Usage:
+#   Start:   docker compose up -d
+#   Stop:    docker compose down
+#   Logs:    docker compose logs -f litellm
+#   Restart: docker compose restart litellm
+#
+# Admin UI:  http://localhost:4000/ui
+#   Username: admin
+#   Password: admin123
+# ============================================================
+
+services:
+
+  # ── PostgreSQL — required for LiteLLM Admin UI login ──────
+  postgres:
+    image: postgres:16-alpine
+    container_name: litellm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: litellm_pass
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ── LiteLLM Proxy + Admin UI ───────────────────────────────
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    container_name: litellm-proxy
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    ports:
+      - "4000:4000"
+
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+
+    env_file:
+      - ./research_pipeline/.env
+
+    environment:
+      # Database URL — enables Admin UI login
+      DATABASE_URL: postgresql://litellm:litellm_pass@postgres:5432/litellm
+      # Admin UI credentials
+      UI_USERNAME: admin
+      UI_PASSWORD: admin123
+      # Store model config in DB (enables UI model management)
+      STORE_MODEL_IN_DB: "True"
+
+    command: >
+      --config /app/config.yaml
+      --port 4000
+      --num_workers 2
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://localhost:4000/v1/models', headers={'Authorization': 'Bearer sk-research-pipeline'}), timeout=5)"]
+      interval: 15s
+      timeout: 8s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  postgres_data:
+    driver: local
