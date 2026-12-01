@@ -1,0 +1,57 @@
+# Render Blueprint for the isolated deployment branch.
+# Free services are suitable for a demo, not production: they sleep when idle
+# and their local files are ephemeral. See DEPLOY_RENDER.md before provisioning.
+
+envVarGroups:
+  - name: research-pipeline-shared
+    envVars:
+      - key: LITELLM_MASTER_KEY
+        generateValue: true
+
+services:
+  - type: web
+    name: research-pipeline-llm
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: deployment
+    dockerfilePath: ./litellm/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: research-pipeline-shared
+      - key: GROQ_API_KEY
+        sync: false
+
+  - type: web
+    name: research-pipeline-api
+    runtime: python
+    plan: free
+    region: singapore
+    branch: deployment
+    rootDir: research_pipeline
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: research-pipeline-shared
+      - key: LITELLM_PROXY
+        value: https://research-pipeline-llm.onrender.com
+      - key: FRONTEND_ORIGIN
+        value: https://research-pipeline-ui.onrender.com
+      - key: CHROMA_PATH
+        value: /tmp/chroma_db
+      - key: OUTPUT_DIR
+        value: /tmp/output
+      - key: PYTHON_VERSION
+        value: 3.11.11
+
+  - type: web
+    name: research-pipeline-ui
+    runtime: static
+    branch: deployment
+    rootDir: frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_URL
+        value: https://research-pipeline-api.onrender.com
