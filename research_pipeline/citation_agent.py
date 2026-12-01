@@ -27,8 +27,8 @@ BASE_OUTPUT = os.path.abspath(
 
 SECTION_ORDER = [
     "Executive Summary", "Background", "Key Findings",
-    "Analysis", "Data & Statistics", "Conclusion",
-    "Recommendations", "Future Research", "References",
+    "Analysis", "Data and Statistics", "Data & Statistics",
+    "Conclusion", "Recommendations", "Future Research", "References",
 ]
 
 # Section heading keyword → visual key
@@ -39,15 +39,14 @@ SECTION_VISUAL_MAP = {
     "data":              "stats_chart",
     "statistic":         "stats_chart",
     "conclusion":        "conclusion_chart",
-    "recommendation":    "conclusion_chart",
 }
 
 VISUAL_TITLES = {
     "kpi_scorecard":    "Key Performance Indicators",
-    "findings_chart":   "Key Findings — Sources per Finding",
+    "findings_chart":   "Citations per Source",
     "analysis_chart":   "Analysis — Comparative Metrics",
     "stats_chart":      "Key Statistics",
-    "conclusion_chart": "Trend & Recommendations Overview",
+    "conclusion_chart": "Trend Over Time",
     "mindmap":          "Report Outline — Section Flow",
 }
 
@@ -55,17 +54,15 @@ VISUAL_INSIGHTS = {
     "kpi_scorecard":
         "Core metrics extracted from the report. Larger values indicate greater scale or impact.",
     "findings_chart":
-        "Each bar shows how many sources [Web N]/[Doc N] support that finding. "
-        "See numbered summaries below the chart.",
+        "Citation frequency across the entire report for each referenced source.",
     "analysis_chart":
         "Comparative metrics from the analysis section. Highlighted bar marks the peak value.",
     "stats_chart":
-        "All quantitative data points from the report. "
-        "Blue highlight marks the highest recorded value.",
+        "All quantitative data points from the report.",
     "conclusion_chart":
-        "Temporal trend or recommendation priority derived from the report conclusions.",
+        "Temporal trend extracted from dated quantitative figures in the report.",
     "mindmap":
-        "Top-down outline of report sections in reading order.",
+        "Concept map of findings, technologies, metrics, and trends.",
 }
 
 
@@ -203,39 +200,91 @@ def _print_directory_tree(paths: dict) -> None:
 
 # ── Citations (deduplicated) ──────────────────────────────────
 
-def format_citations(web_results: list, rag_results: list, report: str) -> list:
-    """Each unique source appears ONCE even if cited multiple times."""
-    cited_web = set(int(n) for n in re.findall(r"\[Web\s*(\d+)\]", report, re.IGNORECASE))
-    cited_doc = set(int(n) for n in re.findall(r"\[Doc\s*(\d+)\]", report, re.IGNORECASE))
-    citations = []
-    seen_urls: set = set()
+def renumber_citations(report: str, web_results: list, rag_results: list) -> tuple[str, list]:
+    """
+    Renumber [Web N] and [Doc N] sequentially (1..M, 1..K) by first appearance
+    in the report body using a single re.sub callback, and build ## References
+    from the exact same mapping so numbers match everywhere.
+    """
+    body = report[:report.index("## References")].rstrip() if "## References" in report else report.rstrip()
 
-    for i, r in enumerate(web_results, 1):
-        if i in cited_web:
+    web_map: dict[int, int] = {}
+    doc_map: dict[int, int] = {}
+    url_to_new: dict[str, int] = {}
+    doc_to_new: dict[str, int] = {}
+    citations: list[str] = []
+
+    def _replace(match: re.Match) -> str:
+        kind = match.group(1).lower()
+        old_idx = int(match.group(2))
+
+        if kind == "web":
+            if old_idx < 1 or old_idx > len(web_results):
+                return ""
+            if old_idx not in web_map:
+                src = web_results[old_idx - 1]
+                url = src.get("url", "")
+                if url and url in url_to_new:
+                    web_map[old_idx] = url_to_new[url]
+                else:
+                    new_idx = len(url_to_new) + 1 if url else (max(web_map.values(), default=0) + 1)
+                    if url:
+                        url_to_new[url] = new_idx
+                    web_map[old_idx] = new_idx
+            return f"[Web {web_map[old_idx]}]"
+
+        if old_idx < 1 or old_idx > len(rag_results):
+            return ""
+        if old_idx not in doc_map:
+            src = rag_results[old_idx - 1]
+            name = os.path.basename(src.get("source", "doc"))
+            if name in doc_to_new:
+                doc_map[old_idx] = doc_to_new[name]
+            else:
+                new_idx = len(doc_to_new) + 1
+                doc_to_new[name] = new_idx
+                doc_map[old_idx] = new_idx
+        return f"[Doc {doc_map[old_idx]}]"
+
+    renumbered_body = re.sub(r"\[(Web|Doc)\s*(\d+)\]", _replace, body, flags=re.IGNORECASE)
+    # Clean any space left if an invalid out-of-range marker was removed
+    renumbered_body = re.sub(r"[ \t]+([.,;:])", r"\1", renumbered_body)
+
+    seen_web_new: set[int] = set()
+    for old_idx, new_idx in web_map.items():
+        if new_idx in seen_web_new:
+            continue
+        seen_web_new.add(new_idx)
+        r = web_results[old_idx - 1]
+        citations.append(f"[Web {new_idx}] {r.get('title', 'Web Source')} — {r.get('url', '')}")
+
+    seen_doc_new: set[int] = set()
+    for old_idx, new_idx in doc_map.items():
+        if new_idx in seen_doc_new:
+            continue
+        seen_doc_new.add(new_idx)
+        r = rag_results[old_idx - 1]
+        citations.append(f"[Doc {new_idx}] {os.path.basename(r.get('source', 'doc'))}")
+
+    if not citations and web_results:
+        seen_urls: set[str] = set()
+        for r in web_results:
             url = r.get("url", "")
             if url and url in seen_urls:
                 continue
             seen_urls.add(url)
-            citations.append(f"[Web {i}] {r.get('title', 'Web Source')} — {url}")
+            idx = len(citations) + 1
+            citations.append(f"[Web {idx}] {r.get('title', 'Web Source')} — {url}")
 
-    seen_docs: set = set()
-    doc_idx = 1
-    for r in rag_results:
-        name = os.path.basename(r.get("source", "doc"))
-        if name in seen_docs:
-            doc_idx += 1
-            continue
-        seen_docs.add(name)
-        if doc_idx in cited_doc:
-            citations.append(f"[Doc {doc_idx}] {name}")
-        doc_idx += 1
+    if citations:
+        renumbered_body += "\n\n## References\n" + "\n".join(f"- {c}" for c in citations)
 
-    if not citations:
-        for i, r in enumerate(web_results, 1):
-            url = r.get("url", "")
-            if url not in seen_urls:
-                seen_urls.add(url)
-                citations.append(f"[Web {i}] {r.get('title', 'Web Source')} — {url}")
+    return renumbered_body, citations
+
+
+def format_citations(web_results: list, rag_results: list, report: str) -> list:
+    """Return deduplicated sequentially-numbered citations matching first appearance."""
+    _, citations = renumber_citations(report, web_results, rag_results)
     return citations
 
 
@@ -260,28 +309,29 @@ def run(memory):
     memory.add_log("Citation Agent", f"Output directory: {paths['dir']}")
     print(f"  Output dir: {paths['dir']}")
 
-    # ── Deduplicated citations ────────────────────────────────
-    memory.add_log("Citation Agent", "Building deduplicated citations...")
-    memory.citations = format_citations(
-        memory.web_results,
-        memory.rag_results,
-        memory.final_report or memory.draft_report,
-    )
-    memory.add_log("Citation Agent", f"Built {len(memory.citations)} unique citations")
-
     from report_renderer import fix_markdown_structure
     from report_quality import enrich_report
 
-    raw = verify_citations(
-        memory.final_report or memory.draft_report,
-        memory.citations,
-    )
+    # ── Reorder & enrich body before sequential renumbering ───
+    raw = memory.final_report or memory.draft_report
+    if "## References" in raw:
+        raw = raw[:raw.index("## References")].rstrip()
+    raw = reorder_sections(raw)
     raw = enrich_report(
         raw,
         memory.research_summary or "",
         memory.web_results,
         memory.rag_results,
     )
+
+    # ── Sequential citation renumbering + References build ────
+    memory.add_log("Citation Agent", "Renumbering citations and building references...")
+    raw, memory.citations = renumber_citations(
+        raw,
+        memory.web_results,
+        memory.rag_results,
+    )
+    memory.add_log("Citation Agent", f"Built {len(memory.citations)} unique sequential citations")
     memory.report_with_citations = fix_markdown_structure(raw)
 
     # ── Generate section visuals (semantic selection) ─────────

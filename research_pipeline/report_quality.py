@@ -22,13 +22,13 @@ def _extract_section(report: str, keyword: str) -> str:
 
 def _replace_section(report: str, keyword: str, new_body: str) -> str:
     pattern = re.compile(
-        r"(^##\s+.*" + re.escape(keyword) + r".*$)(.*?)(?=^## |\Z)",
+        r"(^##\s+[^\n]*" + re.escape(keyword) + r"[^\n]*\n)(.*?)(?=^## |\Z)",
         re.IGNORECASE | re.MULTILINE | re.DOTALL,
     )
     m = pattern.search(report)
     if not m:
         return report
-    heading = m.group(1)
+    heading = m.group(1).rstrip()
     replacement = f"{heading}\n\n{new_body.strip()}\n\n"
     return report[: m.start()] + replacement + report[m.end() :]
 
@@ -52,16 +52,24 @@ def fix_data_table_sources(report: str, web_results: list, rag_results: list) ->
     default_doc = "[Doc 1]" if rag_results else ""
     fallback = default_web or default_doc or "[Web 1]"
 
+    saw_table_header = False
     for line in lines:
         if not line.strip().startswith("|"):
+            saw_table_header = False
             out_lines.append(line)
             continue
-        if re.match(r"^\|[-: |]+\|$", line.strip()):
+        if re.match(r"^\|[-: |]+\|?$", line.strip()):
             out_lines.append(line)
             continue
 
         cells = [c.strip() for c in line.strip("|").split("|")]
         if len(cells) < 3:
+            out_lines.append(line)
+            continue
+
+        # Never overwrite the markdown table header row (e.g. | Metric | Value | Source |)
+        if not saw_table_header or cells[0].lower() == "metric":
+            saw_table_header = True
             out_lines.append(line)
             continue
 
@@ -117,6 +125,27 @@ def ensure_analysis_section(report: str, research_summary: str) -> str:
     return report + insert
 
 
+def drop_non_metric_table_rows(report: str) -> str:
+    """
+    Drop 'Publication date' (and similar publication-date metadata) rows
+    from the Data & Statistics table so only quantitative metrics remain.
+    """
+    section = _extract_section(report, "Data")
+    if not section or "|" not in section:
+        return report
+
+    out_lines = []
+    for line in section.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("|") and not re.match(r"^\|[-: |]+\|?$", stripped):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if cells and re.search(r"\bpublication\s*date\b", cells[0], re.I):
+                continue
+        out_lines.append(line)
+
+    return _replace_section(report, "Data", "\n".join(out_lines))
+
+
 def enrich_report(
     report: str,
     research_summary: str,
@@ -124,6 +153,7 @@ def enrich_report(
     rag_results: list,
 ) -> str:
     """Run all quality fixes."""
+    report = drop_non_metric_table_rows(report)
     report = fix_data_table_sources(report, web_results, rag_results)
     report = ensure_analysis_section(report, research_summary)
     return report

@@ -83,21 +83,23 @@ def run(memory):
     prompt = f"""Review and improve this research report. Return the complete corrected version.
 
 GROUND TRUTH (only these facts are valid):
-{memory.research_summary[:3000]}
+{memory.research_summary[:4000]}
 
 DRAFT:
-{memory.draft_report[:5000]}
+{memory.draft_report}
 
 CHECKLIST — fix every failure:
 1. CITATIONS: every factual claim has [Web N] or [Doc N]
-2. NO HALLUCINATION: remove claims not in ground truth
-3. SECTIONS: all 7 present with exact headings —
+2. NO HALLUCINATION: remove any claim, number, or extrapolation not explicitly present in GROUND TRUTH
+3. NO DUPLICATE FINDINGS: ensure all numbered items in Key Findings are distinct (remove or replace repeats/paraphrases)
+4. CALIBRATED LANGUAGE: replace overstated words ("proven", "proves", "confirms", "confirmed") with "indicates", "suggests", "reports", or "demonstrates"
+5. SECTIONS: all 7 present with exact headings —
    Executive Summary / Background / Key Findings / Analysis / Data and Statistics / Conclusion / Recommendations
-4. ANALYSIS: 2+ paragraphs, 150+ words, never empty
-5. DATA TABLE: Metric | Value | Source — Source never blank, always [Web N] or [Doc N]
-6. CHART BULLETS: 5+ lines as "- Label: VALUE unit" in Data and Statistics
-7. SPACING: blank line before every ## heading, blank line after every ## heading
-8. LENGTH: 600+ words
+6. ANALYSIS: 2+ paragraphs, 150+ words, never empty
+7. DATA TABLE: Metric | Value | Source — keep ONLY quantitative metric rows (remove publication dates, release dates, or non-numeric rows); Source never blank, always [Web N] or [Doc N]
+8. CHART BULLETS: quantitative lines as "- Label: VALUE unit" in Data and Statistics
+9. SPACING: blank line before every ## heading, blank line after every ## heading
+10. LENGTH: 600+ words
 
 OUTPUT — respond with exactly this structure, nothing before the # title:
 
@@ -124,7 +126,7 @@ IMPROVED REPORT:
             {"role": "user", "content": prompt},
         ],
         temperature=TEMP,
-        max_tokens=2500,
+        max_tokens=3500,
     )
 
     # Parse response

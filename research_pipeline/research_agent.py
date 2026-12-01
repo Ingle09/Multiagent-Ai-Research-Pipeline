@@ -71,18 +71,34 @@ TOOLS = [
 ]
 
 
+def _is_relevant_web_result(topic: str, title: str, snippet: str) -> bool:
+    """Check that a web result matches at least one topic keyword on word boundaries."""
+    import re
+    tokens = [t for t in re.findall(r"[A-Za-z0-9]{2,}", topic.lower())]
+    if not tokens:
+        return True
+    haystack = f"{title} {snippet}".lower()
+    for tok in tokens:
+        if len(tok) <= 3:
+            if re.search(rf"\b{re.escape(tok)}\b", haystack):
+                return True
+        elif tok in haystack:
+            return True
+    return False
+
+
 def web_search(topic: str, rag_context_hint: str = "") -> list:
     """
     Search web using DDGS. RAG context hint refines queries.
-    Returns up to 8 deduplicated results.
+    Filters out off-topic hits and returns up to 8 deduplicated results.
     """
     current_year = datetime.now().year
     last_year    = current_year - 1
 
     base_queries = [
-        f"{topic} {current_year}",
+        f"{topic} overview trends {current_year}",
         f"{topic} latest research {current_year}",
-        f"{topic} trends statistics {last_year} {current_year}",
+        f"{topic} statistics market {last_year} {current_year}",
     ]
     if rag_context_hint:
         base_queries.insert(1, f"{topic} {rag_context_hint[:60]} {current_year}")
@@ -98,45 +114,77 @@ def web_search(topic: str, rag_context_hint: str = "") -> list:
             with DDGS() as ddgs:
                 for r in ddgs.text(query, max_results=6):
                     url = r.get("href", "")
-                    if url and url not in seen_urls:
-                        seen_urls.add(url)
-                        results.append({
-                            "title":   r.get("title", ""),
-                            "url":     url,
-                            "snippet": r.get("body", ""),
-                        })
-            if results:
-                print(f"\n  Web Sources Found:")
-                for i, r in enumerate(results[:8], 1):
-                    print(f"    [Web {i}] {r['title']}")
-                    print(f"             {r['url']}")
+                    title = r.get("title", "")
+                    snippet = r.get("body", "")
+                    if not url or url in seen_urls:
+                        continue
+                    if not _is_relevant_web_result(topic, title, snippet):
+                        continue
+                    seen_urls.add(url)
+                    results.append({
+                        "title":   title,
+                        "url":     url,
+                        "snippet": snippet,
+                    })
+                    if len(results) >= 8:
+                        break
+            if len(results) >= 5:
                 break
             time.sleep(0.5)
         except Exception as e:
             print(f"    Search error: {e}")
 
+    if results:
+        print(f"\n  Web Sources Found:")
+        for i, r in enumerate(results[:8], 1):
+            print(f"    [Web {i}] {r['title']}")
+            print(f"             {r['url']}")
+
     return results[:8]
 
 
-def rag_search(topic: str, vector_store) -> list:
+def _build_rag_query(topic: str, keywords: str = "") -> str:
+    """Combine topic and planned keywords without duplicate tokens."""
+    tokens = []
+    seen: set[str] = set()
+    for word in f"{topic} {keywords}".split():
+        norm = word.lower().strip(",.;:")
+        if norm and norm not in seen:
+            seen.add(norm)
+            tokens.append(word)
+    return " ".join(tokens) or topic
+
+
+def rag_search(topic: str, vector_store, keywords: str = "") -> list:
     """
-    Search ChromaDB. Runs BEFORE web search so context is available.
-    Returns deduplicated chunks (one entry per unique source file).
+    Search ChromaDB with similarity_search_with_score using an expanded query
+    (topic + keywords). Drops chunks beyond RAG_MAX_DISTANCE, logs all scores,
+    and returns deduplicated chunks (best score per unique source file).
     """
     if vector_store is None:
         return []
     try:
         top_k = int(os.getenv("RAG_TOP_K", "6"))
-        hits  = vector_store.similarity_search(topic, k=top_k)
+        max_distance = float(os.getenv("RAG_MAX_DISTANCE", "1.25"))
+        expanded_query = _build_rag_query(topic, keywords)
+        print(f"  [RAG] Query: {expanded_query!r} (max_distance={max_distance})")
+
+        hits = vector_store.similarity_search_with_score(expanded_query, k=top_k)
 
         seen_sources: dict = {}
-        for h in hits:
-            src = h.metadata.get("source", "doc")
+        for doc, score in hits:
+            src = doc.metadata.get("source", "doc")
             basename = os.path.basename(src)
-            if basename not in seen_sources:
+            status = "KEEP" if score <= max_distance else "DROP"
+            print(f"    [RAG] {basename} distance={score:.4f} [{status}]")
+            if score > max_distance:
+                continue
+            prev = seen_sources.get(basename)
+            if prev is None or score < prev["score"]:
                 seen_sources[basename] = {
-                    "content": h.page_content,
+                    "content": doc.page_content,
                     "source":  src,
+                    "score":   round(float(score), 4),
                 }
         return list(seen_sources.values())
     except Exception as e:
@@ -172,11 +220,13 @@ def _call_tools_via_proxy(topic: str, memory) -> dict:
     system_msg = (
         "You are a research planning agent. "
         "Given a research topic, decide which tools to call to gather information. "
-        "Always call both web_search and rag_search."
+        "Always call both web_search and rag_search. "
+        "In rag_search, include the topic plus descriptive domain keywords and synonyms."
     )
     user_msg = (
         f"I need to research: \"{topic}\"\n"
-        f"Please call web_search and rag_search to gather relevant information."
+        f"Please call web_search and rag_search (with expanded topic keywords) "
+        f"to gather relevant information."
     )
 
     try:
@@ -254,9 +304,21 @@ def run(memory):
     memory.add_log("Research Agent", f"Tool calls planned: {', '.join(planned)}")
 
     # ── STEP 2: RAG search ────────────────────────────────────
+    planned_keywords = " ".join(
+        str(tc.get("args", {}).get("query", ""))
+        for tc in tool_plan.get("tool_calls", [])
+        if tc.get("args", {}).get("query")
+    )
     memory.add_log("Research Agent", "Searching local documents (RAG)...")
-    memory.rag_results = rag_search(memory.topic, memory.vector_store)
-    memory.add_log("Research Agent", f"Found {len(memory.rag_results)} unique document sources")
+    memory.rag_results = rag_search(memory.topic, memory.vector_store, keywords=planned_keywords)
+    if memory.rag_results:
+        score_summary = ", ".join(
+            f"{os.path.basename(r['source'])} ({r['score']:.2f})"
+            for r in memory.rag_results if "score" in r
+        )
+        memory.add_log("Research Agent", f"Kept {len(memory.rag_results)} document sources: {score_summary}")
+    else:
+        memory.add_log("Research Agent", "Kept 0 document sources (all beyond RAG_MAX_DISTANCE)")
 
     rag_hint = _extract_rag_hint(memory.rag_results)
 

@@ -9,28 +9,28 @@ model_list:
 
   - model_name: research-fast
     litellm_params:
-      model: groq/llama-3.1-8b-instant
+      model: os.environ/LITELLM_RESEARCH_MODEL
       api_key: os.environ/GROQ_API_KEY
       max_tokens: 2000
       temperature: 0.1
 
   - model_name: writer-quality
     litellm_params:
-      model: groq/llama-3.3-70b-versatile
+      model: os.environ/LITELLM_WRITER_MODEL
       api_key: os.environ/GROQ_API_KEY
       max_tokens: 3500
       temperature: 0.3
 
   - model_name: reviewer-fast
     litellm_params:
-      model: groq/llama-3.3-70b-versatile
+      model: os.environ/LITELLM_REVIEWER_MODEL
       api_key: os.environ/GROQ_API_KEY
       max_tokens: 3500
       temperature: 0.1
 
   - model_name: research-local
     litellm_params:
-      model: groq/llama-3.1-8b-instant
+      model: os.environ/LITELLM_LOCAL_MODEL
       api_key: os.environ/GROQ_API_KEY
       max_tokens: 2000
       temperature: 0.1

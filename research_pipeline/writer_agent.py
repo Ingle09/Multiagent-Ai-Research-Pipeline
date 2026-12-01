@@ -59,7 +59,7 @@ TOOLS = [
             "description": (
                 "Validate that a report contains all required sections and meets "
                 "quality standards before finalising. Returns validation result."
-            ),
+            ), 
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -171,7 +171,7 @@ def run(memory):
 
     prompt = f"""Write a professional research report on: "{memory.topic}"
 
-Use ONLY the research findings below. Do not add facts from your training data.
+Use ONLY facts, figures, and claims EXPLICITLY stated in the research findings below. Do not add facts or extrapolate claims not explicitly present in the research brief.
 
 === RESEARCH FINDINGS ===
 {memory.research_summary}
@@ -189,22 +189,23 @@ with a blank line before and after it. Never glue a heading to the end of a para
 2-3 paragraphs. Each paragraph separated by a blank line. Cite sources throughout.
 
 ## Key Findings
-Exactly 6 numbered findings. Format:
+Exactly 6 distinct, non-duplicate numbered findings (never repeat or paraphrase the same fact). Format:
 1. [Complete sentence with specific fact] [Web N]
 2. [Complete sentence with specific fact] [Doc N]
 (each on its own line, no sub-bullets)
 
 ## Analysis
 Exactly 2 paragraphs separated by a blank line. Minimum 150 words total.
-Interpret findings: what the data implies, relationships, real-world impact. Cite inline.
+Interpret only what the cited data directly supports. Cite inline.
 
 ## Data and Statistics
 First: a markdown table with this exact header row:
 | Metric | Value | Source |
 |--------|-------|--------|
-Minimum 5 data rows. Source column must contain [Web N] or [Doc N] — never blank.
+Include ONLY quantitative metrics with numeric values (market sizes, percentages, growth rates, counts, accuracy scores). Do NOT include publication dates, release dates, or qualitative text rows.
+Minimum 5 data rows (or as many quantitative metrics exist in the brief). Source column must contain [Web N] or [Doc N] — never blank.
 
-Then: bullet points for chart generation (minimum 5):
+Then: bullet points for chart generation (minimum 5, quantitative only):
 - Metric Name: VALUE unit
 Example: - Market Size: 150 billion
 
@@ -219,7 +220,8 @@ Exactly 5 numbered recommendations. Format:
 === RULES ===
 - Minimum 700 words
 - Every factual claim needs [Web N] or [Doc N]
-- Do not invent statistics not in the research findings
+- Do not invent statistics or include claims not explicitly present in the research findings
+- Avoid overstated certainty words like "proven", "proves", "confirms", or "confirmed" (use "indicates", "reports", "suggests", or "demonstrates" instead)
 - Section headings must match exactly as shown (## Executive Summary, etc.)
 - Put a blank line before every ## heading
 - Put a blank line after every ## heading before the first paragraph"""

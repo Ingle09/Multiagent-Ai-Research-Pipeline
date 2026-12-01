@@ -27,50 +27,60 @@ OUTPUT = os.path.abspath(
 def _safe(text: str) -> str:
     """
     Normalize to latin-1 safe string for fpdf.
-    Explicitly maps common Unicode punctuation to ASCII equivalents
-    before NFKD normalization to avoid '?' replacement artifacts.
+    Maps common Unicode dashes, spaces, quotes, and math symbols to ASCII
+    before NFKD normalization so '?' replacement artifacts never appear.
     """
     text = str(text)
-    # Map common non-latin-1 punctuation to safe ASCII equivalents
     replacements = {
-        "\u2014": "-",   # em dash
-        "\u2013": "-",   # en dash
-        "\u2018": "'",   # left single quote
-        "\u2019": "'",   # right single quote
-        "\u201c": '"',   # left double quote
-        "\u201d": '"',   # right double quote
-        "\u2026": "...", # ellipsis
-        "\u00b7": "-",   # middle dot
-        "\u2022": "-",   # bullet
-        "\u2192": "->",  # right arrow
-        "\u2190": "<-",  # left arrow
-        "\u00d7": "x",   # multiplication sign
-        "\u00f7": "/",   # division sign
+        "\u2010": "-",     # hyphen
+        "\u2011": "-",     # non-breaking hyphen
+        "\u2012": "-",     # figure dash
+        "\u2013": "-",     # en dash
+        "\u2014": "-",     # em dash
+        "\u2015": "-",     # horizontal bar
+        "\u2212": "-",     # minus sign
+        "\u2018": "'",     # left single quote
+        "\u2019": "'",     # right single quote
+        "\u201c": '"',     # left double quote
+        "\u201d": '"',     # right double quote
+        "\u2026": "...",   # ellipsis
+        "\u00b7": "-",     # middle dot
+        "\u2022": "-",     # bullet
+        "\u2192": "->",    # right arrow
+        "\u2190": "<-",    # left arrow
+        "\u00d7": "x",     # multiplication sign
+        "\u00f7": "/",     # division sign
+        "\u2265": ">=",    # greater than or equal
+        "\u2264": "<=",    # less than or equal
+        "\u2248": "~",     # approximately equal
+        "\u00b1": "+/-",   # plus-minus
+        "\u00a0": " ",     # non-breaking space
+        "\u202f": " ",     # narrow no-break space
+        "\u2009": " ",     # thin space
+        "\u2007": " ",     # figure space
+        "\u200b": "",      # zero-width space
+        "\u200c": "",      # zero-width non-joiner
+        "\u200d": "",      # zero-width joiner
+        "\ufeff": "",      # BOM
     }
     for char, replacement in replacements.items():
         text = text.replace(char, replacement)
     return unicodedata.normalize("NFKD", text).encode("latin-1", errors="replace").decode("latin-1")
 
-def _strip_md(text: str) -> str:
-    """Strip markdown formatting, image tags, and citation brackets."""
+def _strip_md(text: str, strip_edges: bool = True) -> str:
+    """Strip markdown formatting and image tags while keeping inline [Web N]/[Doc N] citations."""
     text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
     text = re.sub(r"\*(.*?)\*",     r"\1", text)
     text = re.sub(r"`(.*?)`",       r"\1", text)
-    text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", text)
     text = re.sub(r"!\[.*?\]\(.*?\)", "", text)
-    # Remove citation markers like [Web 1] [Doc 2]
-    text = re.sub(r"\[(?:Web|Doc)\s*\d+\]", "", text, flags=re.IGNORECASE)
-    return text.strip()
+    text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", text)
+    text = re.sub(r"(\d)\s+%", r"\1%", text)
+    text = re.sub(r"(\S)\s+([.,;:])", r"\1\2", text)
+    return text.strip() if strip_edges else text
 
 def _strip_md_keep_cite(text: str) -> str:
-    """Strip markdown formatting but KEEP citation markers like [Web 1] [Doc 1].
-    Used for table Source columns where citations are the content."""
-    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
-    text = re.sub(r"\*(.*?)\*",     r"\1", text)
-    text = re.sub(r"`(.*?)`",       r"\1", text)
-    text = re.sub(r"!\[.*?\]\(.*?\)", "", text)
-    # Keep [Web N] and [Doc N] — do NOT strip them
-    return text.strip()
+    """Strip markdown formatting while keeping [Web N] / [Doc N] citations."""
+    return _strip_md(text)
 
 def _slug(topic: str) -> str:
     return re.sub(r"[^\w\s]", "", topic).strip().replace(" ", "_")[:40]
@@ -135,13 +145,18 @@ def parse_report(content: str) -> tuple:
     return title, sections
 
 
+def _smart_title(text: str) -> str:
+    """Title-case words while preserving existing uppercase acronyms (e.g. AI, CAGR)."""
+    return " ".join(w if w.isupper() else w.capitalize() for w in text.strip().split())
+
+
 def _extract_metrics_from_body(body: str, seen_global: set = None) -> list:
     """
     Extract (label, value, unit) from bullet AND plain 'Label: VALUE unit' lines.
     seen_global: shared set across sections to prevent duplicate metric tiles.
     """
     pattern = re.compile(
-        r"^[-*]?\s*([A-Za-z][A-Za-z\s\-/]{2,35}?)\s*:\s*\$?(\d+(?:\.\d+)?)\s*"
+        r"^[-*]?\s*([A-Za-z][A-Za-z\s\-/]{2,45}?)\s*:\s*\$?(\d+(?:\.\d+)?)\s*"
         r"(billion|million|trillion|thousand|%|B|M|K|T)?",
         re.IGNORECASE | re.MULTILINE,
     )
@@ -150,7 +165,7 @@ def _extract_metrics_from_body(body: str, seen_global: set = None) -> list:
     seen_local: set = set()
     result = []
     for label, value, unit in pattern.findall(body):
-        label = label.strip().title()
+        label = _smart_title(label)
         if any(w in label.lower() for w in skip) or len(label) < 4:
             continue
         key = label.lower()
@@ -161,7 +176,7 @@ def _extract_metrics_from_body(body: str, seen_global: set = None) -> list:
         seen_local.add(key)
         if seen_global is not None:
             seen_global.add(key)
-        result.append((label[:30], float(value), unit.strip() if unit else ""))
+        result.append((label[:42], float(value), unit.strip() if unit else ""))
         if len(result) >= 6:
             break
     return result
@@ -478,6 +493,7 @@ class _ReportPDF:
                 inner.set_draw_color(*_C_BORDER)
                 inner.set_line_width(0.2)
                 inner.line(_ML, 15, _A4_W - _MR, 15)
+                inner.set_xy(_ML, _MT)
 
             def footer(inner):
                 if inner.page_no() <= 2:
@@ -488,7 +504,7 @@ class _ReportPDF:
                 inner.set_xy(_ML, _A4_H - 12)
                 inner.set_font("Helvetica", "I", 7.5)
                 inner.set_text_color(*_C_MUTED)
-                inner.cell(_TW, 8, f"Page {inner.page_no() - 2}", align="C")
+                inner.cell(_TW, 8, f"Page {inner.page_no()}", align="C")
 
         self.pdf = _PDF()
         self.pdf.set_margins(left=_ML, top=_MT, right=_MR)
@@ -642,12 +658,16 @@ class _ReportPDF:
         self.pdf.line(_ML + 15, _TOC_RULE_Y, _A4_W - _MR - 15, _TOC_RULE_Y)
         self.pdf.set_line_width(0.2)
 
-        sec_num = 0
-        for s in sections:
-            if s.level != 2 or "reference" in s.heading.lower():
-                continue
-            sec_num += 1
+        toc_items = [
+            s.heading for s in sections
+            if s.level == 2 and "reference" not in s.heading.lower() and s.body.strip()
+        ]
+        if page_nums:
+            for extra in ("References", "Concept Map"):
+                if extra in page_nums:
+                    toc_items.append(extra)
 
+        for sec_num, heading_title in enumerate(toc_items, 1):
             row_y = _TOC_ROWS_START + (sec_num - 1) * _TOC_ROW_H
             if row_y > _A4_H - 30:
                 break
@@ -669,7 +689,7 @@ class _ReportPDF:
             self._set_color(*_C_TEXT)
             title_w = _TW - 44
             self.pdf.set_xy(_ML + 14, row_y + 2)
-            self.pdf.cell(title_w, 6, _safe(s.heading[:55]),
+            self.pdf.cell(title_w, 6, _safe(heading_title[:55]),
                           new_x=self._XPos.RIGHT, new_y=self._YPos.TOP)
 
             # Dot leaders — fixed position
@@ -682,8 +702,8 @@ class _ReportPDF:
 
             # Page number — right-aligned, fixed position
             pg_str = ""
-            if page_nums and s.heading in page_nums:
-                pg_str = str(page_nums[s.heading])
+            if page_nums and heading_title in page_nums:
+                pg_str = str(page_nums[heading_title])
             self._font("B", 9)
             self._set_color(*_C_PRIMARY)
             self.pdf.set_xy(dot_x + 14, row_y + 2)
@@ -699,12 +719,11 @@ class _ReportPDF:
         Page number recorded AFTER page-break check so TOC is always accurate.
         """
         # 50mm ensures heading + at least 2 lines of body fit on same page
-        self._check_page_break(50)
         self._ln(10)
+        self._check_page_break(50)
 
-        # Record page number AFTER the page break — this is the actual page
-        content_page = max(1, self.pdf.page_no() - 2)
-        self.toc_entries.append((heading, content_page))
+        # Record actual PDF page number AFTER the page break
+        self.toc_entries.append((heading, self.pdf.page_no()))
 
         y0 = self._y()
         H  = 13   # heading block height mm
@@ -793,7 +812,7 @@ class _ReportPDF:
         cols    = min(3, n)
         gap     = 4                              # mm gap between tiles
         tile_w  = (_TW - gap * (cols - 1)) / cols
-        tile_h  = 20
+        tile_h  = 24
         start_y = self._y()
 
         for i in range(n):
@@ -822,12 +841,12 @@ class _ReportPDF:
             self.pdf.cell(tile_w, 8, val_str, align="C",
                           new_x=self._XPos.LEFT, new_y=self._YPos.TOP)
 
-            # Label — small, muted, bottom of tile
+            # Label — wrapped cleanly up to 2 lines without mid-word clipping
             self._font("", 7.5)
             self._set_color(*_C_MUTED)
-            self.pdf.set_xy(x, y + 12)
-            self.pdf.cell(tile_w, 6, _safe(lbl[:22]), align="C",
-                          new_x=self._XPos.LEFT, new_y=self._YPos.TOP)
+            self.pdf.set_xy(x + 2, y + 12.5)
+            self.pdf.multi_cell(tile_w - 4, 3.8, _safe(lbl), align="C",
+                                new_x=self._XPos.LEFT, new_y=self._YPos.TOP)
 
         rows = math.ceil(n / cols)
         self.pdf.set_y(start_y + rows * (tile_h + gap) + 3)
@@ -846,14 +865,14 @@ class _ReportPDF:
         last = 0
         for m in pattern.finditer(text):
             if m.start() > last:
-                segments.append((_strip_md(text[last:m.start()]), False, False))
+                segments.append((_strip_md(text[last:m.start()], strip_edges=False), False, False))
             if m.group(1) is not None:
-                segments.append((_strip_md(m.group(1)), True, False))
+                segments.append((_strip_md(m.group(1), strip_edges=False), True, False))
             elif m.group(2) is not None:
-                segments.append((_strip_md(m.group(2)), False, True))
+                segments.append((_strip_md(m.group(2), strip_edges=False), False, True))
             last = m.end()
         if last < len(text):
-            segments.append((_strip_md(text[last:]), False, False))
+            segments.append((_strip_md(text[last:], strip_edges=False), False, False))
 
         # Plain text — use multi_cell for proper word-wrap
         if len(segments) <= 1 or all(not b and not i for _, b, i in segments):
@@ -909,6 +928,12 @@ class _ReportPDF:
             # Skip base64 image lines only (removed the >500 char drop)
             if "data:image/" in line:
                 flush_para()
+                continue
+
+            # Skip leaked prompt helper labels like "Chart Bullets"
+            if re.match(r"^(?:#{1,3}\s*)?(?:\*\*)?chart\s+bullets(?:\*\*)?:?$", stripped, re.I):
+                flush_para()
+                merged.append(("chart_bullets_marker", ""))
                 continue
 
             if not stripped:
@@ -982,7 +1007,6 @@ class _ReportPDF:
             for ri, row in enumerate(valid):
                 cells = [c.strip() for c in row.strip("|").split("|")]
                 cells += [""] * (cols_n - len(cells))
-                self._check_page_break(8)
 
                 if ri == 0:
                     self._set_fill(*_C_PRIMARY)
@@ -993,33 +1017,69 @@ class _ReportPDF:
                     self._set_color(*_C_TEXT)
                     self._font("", 8.5)
 
-                self.pdf.set_x(_ML)
+                rendered_cells = []
+                max_lines = 1
                 for ci, cell in enumerate(cells):
                     is_last = ci == len(cells) - 1
                     cw = col_widths[ci] if ci < len(col_widths) else col_widths[-1]
-                    # Last column (Source) keeps citation markers [Web N]/[Doc N]
-                    # All other columns strip them
-                    if is_last and ri > 0:
-                        cell_text = _safe(_strip_md_keep_cite(cell))
-                    else:
-                        cell_text = _safe(_strip_md(cell))
-                    self.pdf.cell(
-                        cw, 7.0, cell_text,
-                        border=1, fill=True,
-                        new_x=self._XPos.LMARGIN if is_last else self._XPos.RIGHT,
-                        new_y=self._YPos.NEXT if is_last else self._YPos.TOP,
+                    cell_text = _safe(_strip_md_keep_cite(cell) if (is_last and ri > 0) else _strip_md(cell))
+                    lines = self.pdf.multi_cell(
+                        max(cw - 3, 10), 4.5, cell_text,
+                        dry_run=True, output="LINES",
                     )
+                    max_lines = max(max_lines, len(lines) or 1)
+                    rendered_cells.append((cw, cell_text))
+
+                row_h = max(7.0, max_lines * 4.5 + 2.5)
+                self._check_page_break(row_h)
+
+                # Re-apply row styling in case _check_page_break added a page
+                if ri == 0:
+                    self._set_fill(*_C_PRIMARY)
+                    self._set_color(*_C_WHITE)
+                    self._font("B", 8.5)
+                else:
+                    self._set_fill(*(_C_CARD if ri % 2 == 0 else _C_WHITE))
+                    self._set_color(*_C_TEXT)
+                    self._font("", 8.5)
+
+                ry = self._y()
+                cx = _ML
+                for cw, cell_text in rendered_cells:
+                    self.pdf.rect(cx, ry, cw, row_h, "FD")
+                    self.pdf.set_xy(cx + 1.5, ry + 1.25)
+                    self.pdf.multi_cell(
+                        max(cw - 3, 10), 4.5, cell_text,
+                        new_x=self._XPos.LEFT, new_y=self._YPos.TOP,
+                    )
+                    cx += cw
+                self.pdf.set_xy(_ML, ry + row_h)
+
             self._ln(5)
             in_table = False
             t_rows = []
 
+        saw_table = False
+        skip_post_table_bullets = False
+
         for kind, content in merged:
             if kind == "table":
                 in_table = True
+                saw_table = True
                 t_rows.append(content)
                 continue
             else:
                 flush_table()
+
+            if kind == "chart_bullets_marker":
+                if saw_table:
+                    skip_post_table_bullets = True
+                continue
+
+            if skip_post_table_bullets:
+                if kind in ("bullet", "blank"):
+                    continue
+                skip_post_table_bullets = False
 
             if kind == "blank":
                 self._ln(2)
@@ -1170,6 +1230,7 @@ class _ReportPDF:
             return
         self._check_page_break(24)
         self._ln(8)
+        self.toc_entries.append(("References", self.pdf.page_no()))
 
         # Heading
         y0 = self._y()
@@ -1286,6 +1347,7 @@ class _ReportPDF:
 
             self.pdf.add_page()
             self.pdf.set_auto_page_break(False)
+            self.toc_entries.append(("Concept Map", self.pdf.page_no()))
 
             # White background
             self._set_fill(*_C_WHITE)
@@ -1411,10 +1473,10 @@ class _ReportPDF:
                 # No visual — add spacing between sections
                 self._ln(4)
 
-        self._finalize_toc(sections)
-
         if "mindmap" in visuals:
             self._render_mindmap(visuals["mindmap"])
+
+        self._finalize_toc(sections)
 
         return self.pdf
 

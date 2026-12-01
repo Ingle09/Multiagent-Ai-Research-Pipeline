@@ -40,30 +40,56 @@ CARD_BG  = "#f8fafc"
 
 def _extract_metrics(text: str, max_items: int = 8) -> tuple:
     """
-    Extract (label, value, unit) triples from '- Label: VALUE unit' lines.
+    Extract (label, value, unit) triples from '- Label: VALUE unit' lines
+    and (as fallback) markdown table rows '| Metric | Value | Source |'.
     Returns (labels, values, units) lists.
     """
     pattern = re.compile(
-        r"^[-*]?\s*([A-Za-z][A-Za-z\s\-/]{2,40}?)\s*:\s*\$?(\d+(?:\.\d+)?)\s*"
+        r"^[-*]?\s*([A-Za-z][A-Za-z\s\-/()0-9]{2,45}?)\s*:\s*\$?(\d+(?:\.\d+)?)\s*"
         r"(billion|million|trillion|thousand|%|B|M|K|T)?",
         re.IGNORECASE | re.MULTILINE,
     )
     skip = {"web", "doc", "source", "note", "see", "ref", "page", "figure",
-            "table", "section", "step", "item", "point"}
+            "table", "section", "step", "item", "point", "metric", "value"}
     seen: set = set()
     labels, values, units = [], [], []
+
+    def _add_metric(raw_lbl: str, val_str: str, raw_unit: str):
+        lbl = " ".join(w if w.isupper() else w.capitalize() for w in raw_lbl.strip().split())
+        if any(w in lbl.lower() for w in skip) or len(lbl) < 4:
+            return
+        key = lbl.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        labels.append(lbl[:32])
+        values.append(float(val_str))
+        units.append(raw_unit.strip() if raw_unit else "")
+
     for label, value, unit in pattern.findall(text):
-        label = label.strip().title()
-        if any(w in label.lower() for w in skip):
-            continue
-        if label in seen or len(label) < 4:
-            continue
-        seen.add(label)
-        labels.append(label[:32])
-        values.append(float(value))
-        units.append(unit.strip() if unit else "")
+        _add_metric(label, value, unit)
         if len(labels) >= max_items:
             break
+
+    # Fallback: extract quantitative rows from markdown tables
+    if len(labels) < max_items and "|" in text:
+        val_re = re.compile(
+            r"^\$?(\d+(?:\.\d+)?)\s*(billion|million|trillion|thousand|%|B|M|K|T)?\b",
+            re.IGNORECASE,
+        )
+        for line in text.splitlines():
+            s = line.strip()
+            if not s.startswith("|") or re.match(r"^\|[-: |]+\|?$", s):
+                continue
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if len(cells) < 2 or cells[0].lower() == "metric":
+                continue
+            m = val_re.match(cells[1].replace("\u202f", " ").replace("\u00a0", " "))
+            if m:
+                _add_metric(cells[0], m.group(1), m.group(2) or ("$" if "$" in cells[1] else ""))
+                if len(labels) >= max_items:
+                    break
+
     return labels, values, units
 
 
@@ -83,36 +109,93 @@ def _extract_section(report: str, heading_keyword: str) -> str:
 
 
 def _extract_numbered_items(text: str, max_items: int = 6) -> list:
-    """Extract numbered list items (1. ... 2. ...) from text."""
+    """Extract numbered list items (1. ... 2. ...) from text, stripping markdown/citations."""
     items = re.findall(r"^\d+\.\s+(.+)$", text, re.MULTILINE)
-    return [re.sub(r"\[.*?\]", "", i).strip() for i in items[:max_items]]
+    cleaned = []
+    for i in items[:max_items]:
+        s = re.sub(r"\[.*?\]", "", i)
+        s = re.sub(r"\*\*(.*?)\*\*|\*(.*?)\*|`(.*?)`", lambda m: m.group(1) or m.group(2) or m.group(3) or "", s)
+        cleaned.append(s.strip())
+    return cleaned
 
 
 def _extract_years_values(text: str) -> tuple:
-    """Extract (year, value) pairs for timeline charts."""
-    pattern = re.compile(
-        r"(\b20\d{2}\b).*?(\d+(?:\.\d+)?)\s*(billion|million|%|B|M)?",
+    """
+    Extract (year, value, unit) pairs within the same sentence/line.
+    Requires explicit units ($, billion, million, trillion, %, B, M, T)
+    and ignores calendar dates (e.g. 'September 20, 2026').
+    """
+    date_re = re.compile(
+        r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+        r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|"
+        r"Dec(?:ember)?)\s+\d{1,2},?\s+20\d{2}\b",
         re.IGNORECASE,
     )
-    seen_years: set = set()
-    years, values, units = [], [], []
-    for m in pattern.finditer(text):
-        yr = int(m.group(1))
-        if yr in seen_years or yr < 2018 or yr > 2030:
+    unit_val_re = re.compile(
+        r"(\$)\s*(\d+(?:\.\d+)?)\s*(billion|million|trillion|B|M|T)?|"
+        r"(\d+(?:\.\d+)?)\s*(billion|million|trillion|%|B|M|T)\b",
+        re.IGNORECASE,
+    )
+    year_re = re.compile(r"\b(20\d{2})\b")
+
+    candidates: dict[int, tuple[float, str]] = {}
+    for seg in re.split(r"(?<=[.!?])\s+|\n+", text):
+        cleaned = date_re.sub(" ", seg)
+        years_in_seg = [
+            (m.start(), int(m.group(1)))
+            for m in year_re.finditer(cleaned)
+            if 2018 <= int(m.group(1)) <= 2035
+        ]
+        if not years_in_seg:
             continue
-        seen_years.add(yr)
-        years.append(yr)
-        values.append(float(m.group(2)))
-        units.append(m.group(3) or "")
-        if len(years) >= 6:
-            break
-    # Sort by year
-    if years:
-        pairs = sorted(zip(years, values, units))
-        years  = [p[0] for p in pairs]
-        values = [p[1] for p in pairs]
-        units  = [p[2] for p in pairs]
-    return years, values, units
+
+        vals_in_seg = []
+        for m in unit_val_re.finditer(cleaned):
+            if m.group(1):  # $VALUE [unit]
+                val = float(m.group(2))
+                unit = (m.group(3) or "$").strip()
+            else:           # VALUE unit
+                val = float(m.group(4))
+                unit = (m.group(5) or "").strip()
+            if unit:
+                vals_in_seg.append((m.start(), val, unit))
+
+        if not vals_in_seg:
+            continue
+
+        for y_pos, yr in years_in_seg:
+            if yr in candidates:
+                continue
+            # Pair with nearest unit-bearing value in the same sentence/line
+            nearest = min(vals_in_seg, key=lambda v: abs(v[0] - y_pos))
+            candidates[yr] = (nearest[1], nearest[2])
+
+    if not candidates:
+        return [], [], []
+
+    # Keep only points sharing the dominant normalized unit so axes stay consistent
+    def _norm_unit(u: str) -> str:
+        ul = u.lower()
+        if ul in ("b", "billion"):
+            return "billion"
+        if ul in ("m", "million"):
+            return "million"
+        if ul in ("t", "trillion"):
+            return "trillion"
+        return ul
+
+    unit_counts: dict[str, int] = {}
+    for _, u in candidates.values():
+        nu = _norm_unit(u)
+        unit_counts[nu] = unit_counts.get(nu, 0) + 1
+    dominant = max(unit_counts, key=unit_counts.get)
+
+    pairs = sorted(
+        (yr, val, u)
+        for yr, (val, u) in candidates.items()
+        if _norm_unit(u) == dominant
+    )[:6]
+    return [p[0] for p in pairs], [p[1] for p in pairs], [p[2] for p in pairs]
 
 
 # ── 1. Executive Summary — KPI Scorecard ─────────────────────
@@ -182,94 +265,95 @@ def kpi_scorecard(report: str, topic: str) -> bytes:
         return b""
 
 
-# ── 2. Key Findings — Ranked horizontal bar ───────────────────
+# ── 2. Citation Frequency by Source (across whole report) ────
 
 def findings_chart(report: str, topic: str) -> bytes:
     """
-    Clear bar chart: each numbered finding vs. number of source citations.
-    Easy to read — higher bar = more cited sources supporting that finding.
+    Horizontal bar chart of citations per distinct source ([Web N] / [Doc N])
+    across the entire report body. Skips (returns b'') if fewer than 2 distinct sources.
     """
     try:
         plt, mticker, np = _mpl()
 
-        section = _extract_section(report, "Key Finding")
-        if not section:
-            section = _extract_section(report, "Finding")
-        items = _extract_numbered_items(section, max_items=6)
-        if len(items) < 2:
+        body = report[:report.index("## References")] if "## References" in report else report
+        refs_text = report[report.index("## References"):] if "## References" in report else ""
+
+        # Parse optional short titles from ## References
+        ref_titles: dict[str, str] = {}
+        for line in refs_text.splitlines():
+            m = re.match(r"^[-*]?\s*(\[(?:Web|Doc)\s*\d+\])\s+(.+)$", line.strip(), re.I)
+            if m:
+                tag = re.sub(r"\s+", " ", m.group(1)).strip()
+                tag_norm = f"[{tag[1:-1].split()[0].title()} {tag[1:-1].split()[1]}]"
+                title_only = re.split(r"\s+[—-]\s+https?://", m.group(2))[0].strip()
+                ref_titles[tag_norm] = title_only[:28] + ("..." if len(title_only) > 28 else "")
+
+        counts: dict[str, int] = {}
+        for kind, num in re.findall(r"\[(Web|Doc)\s*(\d+)\]", body, re.IGNORECASE):
+            tag = f"[{kind.title()} {int(num)}]"
+            counts[tag] = counts.get(tag, 0) + 1
+
+        if len(counts) < 2:
             return b""
 
-        # Get raw lines (with citations) to count actual sources per finding
-        raw_items = re.findall(r"^\d+\.\s+(.+)$", section, re.MULTILINE)[:6]
+        ranked = sorted(counts.items(), key=lambda x: (-x[1], x[0]))[:8]
+        # Reverse for top-to-bottom barh order
+        ranked.reverse()
 
-        cite_counts = []
-        summaries = []
-        for i, (item, raw) in enumerate(zip(items, raw_items), 1):
-            # Count citations from the raw line (before stripping)
-            n_cites = len(re.findall(r"\[(?:Web|Doc)\s*\d+\]", raw, re.IGNORECASE))
-            cite_counts.append(n_cites if n_cites > 0 else 1)
-            words = item.split()
-            summaries.append(" ".join(words[:10]) + ("..." if len(words) > 10 else ""))
+        labels = [
+            f"{tag} {ref_titles[tag]}" if tag in ref_titles else tag
+            for tag, _ in ranked
+        ]
+        cite_counts = [c for _, c in ranked]
 
-        n = len(items)
-        # Taller rows so labels never overlap
-        row_h = 1.1
-        legend_h = max(1.2, n * 0.28)
-        fig_h = n * row_h + 2.0 + legend_h
+        n = len(labels)
+        fig_h = max(4.2, n * 0.85 + 1.6)
+        max_lbl = max(len(l) for l in labels)
+        left_margin = min(0.46, max(0.24, max_lbl * 0.011))
+
         fig, ax = plt.subplots(figsize=(11, fig_h))
         fig.patch.set_facecolor(LIGHT_BG)
         ax.set_facecolor(CARD_BG)
 
-        y_labels = [f"Finding {i + 1}" for i in range(n)]
         y_pos = np.arange(n)
         colors = [PALETTE[i % len(PALETTE)] for i in range(n)]
-
-        bars = ax.barh(y_pos, cite_counts, color=colors, height=0.62,
+        bars = ax.barh(y_pos, cite_counts, color=colors, height=0.6,
                        edgecolor="white", linewidth=0.5)
         max_v = max(cite_counts) if cite_counts else 1
 
         for bar, val in zip(bars, cite_counts):
-            label = f"{int(val)} source{'s' if val != 1 else ''}"
-            # Place label inside bar if bar is wide enough, else outside
-            if bar.get_width() > max_v * 0.25:
+            label = f"{int(val)} citation{'s' if val != 1 else ''}"
+            if bar.get_width() > max_v * 0.28:
                 ax.text(bar.get_width() - max_v * 0.03,
                         bar.get_y() + bar.get_height() / 2,
                         label, va="center", ha="right",
                         fontsize=9, color="white", fontweight="bold")
             else:
-                ax.text(bar.get_width() + max_v * 0.04,
+                ax.text(bar.get_width() + max_v * 0.03,
                         bar.get_y() + bar.get_height() / 2,
                         label, va="center", ha="left",
                         fontsize=9, color="#1e293b", fontweight="bold")
 
         ax.set_yticks(y_pos)
-        ax.set_yticklabels(y_labels, fontsize=10, fontweight="bold")
+        ax.set_yticklabels(labels, fontsize=9.5, fontweight="bold")
         ax.set_xlim(0, max(max_v * 1.25, 2))
-        ax.set_xlabel("Number of cited sources [Web N] / [Doc N]", fontsize=10,
-                      color="#374151", labelpad=8)
-        ax.set_title("Key Findings — Sources Supporting Each Point",
+        ax.xaxis.set_major_locator(mticker.MaxNLocator(integer=True))
+        ax.set_xlabel("Citations in Report", fontsize=10, color="#374151", labelpad=8)
+        short = (topic[:50] + "...") if len(topic) > 50 else topic
+        ax.set_title(f"Citations per Source — {short}",
                      fontsize=12, fontweight="bold", color="#1e293b", pad=14)
         ax.tick_params(axis="y", pad=6)
-
-        # Finding text legend below chart — one line per finding
-        legend_lines = [f"{i + 1}. {s}" for i, s in enumerate(summaries)]
-        legend_text = "\n".join(legend_lines)
-        fig.text(0.5, 0.01, legend_text,
-                 ha="center", va="bottom", fontsize=7.5, color="#475569",
-                 transform=fig.transFigure,
-                 bbox=dict(boxstyle="round,pad=0.4", facecolor="#f8fafc",
-                           edgecolor="#e2e8f0", linewidth=0.8))
 
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.spines["left"].set_color("#e2e8f0")
         ax.spines["bottom"].set_color("#e2e8f0")
-        legend_frac = legend_h / fig_h
-        plt.tight_layout(rect=[0, legend_frac + 0.02, 1, 1])
+        plt.tight_layout(pad=1.4)
+        fig.subplots_adjust(left=left_margin, bottom=0.14)
         return _save_buf(fig, plt)
 
     except Exception as e:
-        print(f"  [WARN] Findings chart error: {e}")
+        print(f"  [WARN] Citations chart error: {e}")
         return b""
 
 
@@ -457,19 +541,12 @@ def stats_chart(report: str, topic: str) -> bytes:
         ax.set_title(f"Key Statistics — {short}",
                      fontsize=12, fontweight="bold", color="#1e293b", pad=14)
 
-        insight = f"Highest: {labels[max_idx]} ({values[max_idx]:g}{units[max_idx]})"
-        ax.text(0.98, 0.02, insight, transform=ax.transAxes,
-                ha="right", va="bottom", fontsize=8,
-                color="#1d4ed8", fontweight="bold",
-                bbox=dict(boxstyle="round,pad=0.3", facecolor="#eff6ff",
-                          edgecolor="#bfdbfe", linewidth=1))
-
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.spines["left"].set_color("#e2e8f0")
         ax.spines["bottom"].set_color("#e2e8f0")
         plt.tight_layout(pad=1.5)
-        fig.subplots_adjust(left=left_margin)
+        fig.subplots_adjust(left=left_margin, bottom=0.16)
         return _save_buf(fig, plt)
 
     except Exception as e:
@@ -534,36 +611,7 @@ def conclusion_chart(report: str, topic: str) -> bytes:
             plt.tight_layout(pad=1.2)
             return _save_buf(fig, plt)
 
-        # Fallback: extract recommendations as forward-looking items
-        rec_section = _extract_section(report, "Recommendation")
-        items = _extract_numbered_items(rec_section, max_items=5)
-        if len(items) < 2:
-            return b""
-
-        # Priority bar: show recommendations as priority levels
-        priorities = list(range(len(items), 0, -1))
-        short_items = []
-        for item in items:
-            clean = re.sub(r"\[.*?\]", "", item).strip()
-            words = clean.split()
-            short_items.append(" ".join(words[:6]) + ("..." if len(words) > 6 else ""))
-
-        fig, ax = plt.subplots(figsize=(9, max(3.5, len(items) * 0.8 + 1.2)))
-        fig.patch.set_facecolor(LIGHT_BG)
-        ax.set_facecolor(CARD_BG)
-
-        y_pos = np.arange(len(items))
-        bars  = ax.barh(y_pos, priorities, color=PALETTE[:len(items)],
-                        height=0.55, edgecolor="white")
-        ax.set_yticks(y_pos)
-        ax.set_yticklabels(short_items, fontsize=8.5)
-        ax.set_xlabel("Priority Level", fontsize=9, color="#374151")
-        ax.set_title(f"Recommendations — Priority Ranking\n{topic[:55]}",
-                     fontsize=11, fontweight="bold", color="#1e293b", pad=10)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        plt.tight_layout(pad=1.2)
-        return _save_buf(fig, plt)
+        return b""
 
     except Exception as e:
         print(f"  ⚠️  Conclusion chart error: {e}")
@@ -667,103 +715,155 @@ def mindmap_chart(report: str, topic: str, headings: list = None) -> bytes:
     """
     Radial concept mindmap.
     All content extracted dynamically from the report — nothing hardcoded.
-    Branch data, positions, and styling all driven by env + report text.
+    Wraps labels cleanly, caps findings at 3 staggered nodes, anchors left/right
+    leaves outward, keeps all nodes inside axis bounds, and deduplicates leaves.
     """
-    import os, unicodedata
+    import os, textwrap, unicodedata
     import matplotlib.patches as mpatches
 
     try:
         plt, _, np = _mpl()
 
-        # ── Config (all overridable via env) ──────────────────
-        FIG_W       = float(os.getenv("MINDMAP_FIG_W",    "22"))
-        FIG_H       = float(os.getenv("MINDMAP_FIG_H",    "16"))
+        # ── Config (all overridable via env; min leaf font >= 9) ──
+        FIG_W       = float(os.getenv("MINDMAP_FIG_W",    "14"))
+        FIG_H       = float(os.getenv("MINDMAP_FIG_H",    "15"))
         MAX_LEAVES  = int(os.getenv("MINDMAP_MAX_LEAVES", "4"))
-        WRAP_CHARS  = int(os.getenv("MINDMAP_WRAP_CHARS", "26"))
-        FONT_TITLE  = float(os.getenv("MINDMAP_FONT_TITLE","17"))
-        FONT_HUB    = float(os.getenv("MINDMAP_FONT_HUB",  "12"))
-        FONT_LEAF   = float(os.getenv("MINDMAP_FONT_LEAF",  "9"))
-        FONT_CENTER = float(os.getenv("MINDMAP_FONT_CTR",  "14"))
+        WRAP_CHARS  = int(os.getenv("MINDMAP_WRAP_CHARS", "22"))
+        FONT_TITLE  = max(14.0, float(os.getenv("MINDMAP_FONT_TITLE", "16")))
+        FONT_HUB    = max(11.0, float(os.getenv("MINDMAP_FONT_HUB",   "11.5")))
+        FONT_LEAF   = max(9.0,  float(os.getenv("MINDMAP_FONT_LEAF",  "9.5")))
+        FONT_CENTER = max(12.0, float(os.getenv("MINDMAP_FONT_CTR",   "13.5")))
 
         # ── Text helpers ──────────────────────────────────────
-        def _clean(t: str) -> str:
-            """Normalize unicode → ASCII, strip citations."""
-            t = re.sub(r"\[.*?\]", "", str(t))
-            subs = {"\u2014":"-","\u2013":"-","\u2019":"'",
-                    "\u201c":'"',  "\u201d":'"',  "\u2026":"..."}
+        def _norm_unicode(t: str) -> str:
+            subs = {
+                "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+                "\u2014": "-", "\u2015": "-", "\u2212": "-",
+                "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+                "\u2026": "...", "\u00a0": " ", "\u202f": " ",
+                "\u2009": " ", "\u2007": " ", "\u200b": "", "\u200c": "",
+                "\u200d": "", "\ufeff": "", "\u2265": ">=", "\u2264": "<=",
+            }
             for ch, rep in subs.items():
                 t = t.replace(ch, rep)
+            return t
+
+        def _clean(t: str) -> str:
+            """Normalize unicode → ASCII, strip citations and markdown syntax."""
+            t = _norm_unicode(str(t))
+            t = re.sub(r"\[.*?\]", "", t)
+            t = re.sub(r"\*\*(.*?)\*\*|\*(.*?)\*|`(.*?)`", lambda m: m.group(1) or m.group(2) or m.group(3) or "", t)
+            t = re.sub(r"(\d)\s+%", r"\1%", t)
+            t = re.sub(r"(\S)\s+([.,;:])", r"\1\2", t)
             return (unicodedata.normalize("NFKD", t)
                     .encode("ascii", errors="replace")
                     .decode("ascii").strip())
 
-        def _wrap(text: str) -> str:
-            """Split long text into 2 display lines."""
-            text = _clean(text)[:55]
-            if len(text) <= WRAP_CHARS:
-                return text
-            words = text.split()
-            mid   = max(1, len(words) // 2)
-            return " ".join(words[:mid]) + "\n" + " ".join(words[mid:])
+        def _wrap(text: str, width: int = WRAP_CHARS, max_lines: int = 3) -> str:
+            """Wrap text cleanly into up to max_lines without mid-word breaks."""
+            cleaned = _clean(text)
+            lines = textwrap.wrap(cleaned, width=width, break_long_words=False)
+            if not lines:
+                return cleaned
+            if len(lines) > max_lines:
+                lines = lines[:max_lines]
+                lines[-1] = lines[-1][:max(3, width - 3)].rstrip() + "..."
+            return "\n".join(lines)
 
         def _short(text: str, max_words: int = 8) -> str:
             """Truncate to max_words words."""
             words = _clean(text).split()
             return " ".join(words[:max_words]) + ("..." if len(words) > max_words else "")
 
+        def _norm_key(text: str) -> str:
+            return re.sub(r"[^a-z0-9]+", " ", _clean(text).lower()).strip()
+
+        seen_leaves: set[str] = {_norm_key(topic)}
+
+        def _dedup(items: list[str], limit: int) -> list[str]:
+            unique: list[str] = []
+            for item in items:
+                k = _norm_key(item)
+                if not k or k in seen_leaves:
+                    continue
+                seen_leaves.add(k)
+                unique.append(item)
+                if len(unique) >= limit:
+                    break
+            return unique
+
         # ── Branch data extraction ────────────────────────────
         def _findings() -> list:
             sec = (_extract_section(report, "Key Findings") or
                    _extract_section(report, "Findings") or "")
             items = re.findall(r"^\d+\.\s+(.+)$", sec, re.MULTILINE)
-            out = [_short(i) for i in items if len(i.split()) >= 3][:MAX_LEAVES]
-            if len(out) < 2:   # fallback: any bullet
+            raw = [_short(i) for i in items if len(i.split()) >= 3]
+            if len(raw) < 2:
                 for line in re.findall(r"^[-*]\s+(.+)$", report, re.MULTILINE):
-                    s = _short(line)
-                    if s not in out:
-                        out.append(s)
-                    if len(out) >= MAX_LEAVES:
-                        break
-            return out
+                    raw.append(_short(line))
+            return _dedup(raw, min(MAX_LEAVES, 3))
 
         def _technologies() -> list:
-            body = " ".join([
+            body = _norm_unicode(" ".join([
                 _extract_section(report, s)
                 for s in ("Background", "Analysis", "Key Findings")
-            ])
+            ]))
             skip = {
+                "A","An","In","On","At","To","For","Of","By","As",
                 "The","This","These","Their","There","With","From","That",
                 "When","Where","Which","While","Such","Each","Both","Many",
                 "Most","Some","More","Also","Key","New","Global","Major",
                 "Large","High","Low","Per","Executive","Summary","Background",
                 "Analysis","Conclusion","Recommendations","References",
                 "Statistics","Findings","Market","Growth","Cost","Rate",
-                "Size","Data",
+                "Size","Data","Historical","Simultaneously","Beyond","Meanwhile",
+                "Earlier","Together","Overall","Currently","However","Although",
+                "Despite","Unlike","Controlled","Projected","Expanding",
+                "Image","Figure","Table","Section","Report","Page",
+                "January","February","March","April","May","June","July",
+                "August","September","October","November","December",
+                "Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday",
             }
             counts: dict = {}
-            for m in re.finditer(
-                    r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){0,2})\b", body):
-                t = m.group(1).strip()
-                if not any(w in skip for w in t.split()) and len(t) > 4:
+            patterns = (
+                r"\b([A-Z][a-zA-Z0-9-]+(?:\s+[A-Z][a-zA-Z0-9-]+){1,2})\b",
+                r"\b([A-Z][a-zA-Z0-9]*-[A-Za-z0-9.-]+)\b",
+                r"\b([A-Z]{2,6})\b",
+            )
+            for pat in patterns:
+                for m in re.finditer(pat, body):
+                    t = m.group(1).strip()
+                    parts = t.split()
+                    if any(w in skip for w in parts) or len(t) < 2:
+                        continue
+                    if t.upper() in {"WEB", "DOC", "CAGR", "USA"}:
+                        continue
                     counts[t] = counts.get(t, 0) + 1
-            out = [_clean(t)[:30]
-                   for t, c in sorted(counts.items(), key=lambda x: -x[1])
-                   if c >= 2][:MAX_LEAVES]
-            if len(out) < 2:   # fallback: any capitalized word ≥ 2 hits
-                for t, c in sorted(counts.items(), key=lambda x: -x[1]):
-                    if _clean(t) not in out:
-                        out.append(_clean(t)[:30])
-                    if len(out) >= MAX_LEAVES:
-                        break
-            return out
+            # Also extract lowercase technical noun phrases (e.g. "machine learning", "predictive analytics")
+            for m in re.finditer(
+                r"\b([a-z]+-(?:learning|enabled|powered|driven|based)|"
+                r"(?:machine|deep|reinforcement)\s+learning|"
+                r"natural\s+language\s+processing|"
+                r"predictive\s+analytics|precision\s+medicine|"
+                r"point-of-care\s+\w+|neural\s+networks?)\b",
+                body, re.IGNORECASE,
+            ):
+                t = " ".join(w if w.isupper() else w.capitalize() for w in m.group(1).strip().split())
+                counts[t] = counts.get(t, 0) + 2
+            candidates = [
+                _clean(t)[:30]
+                for t, _ in sorted(counts.items(), key=lambda x: (-x[1], -len(x[0])))
+            ]
+            return _dedup(candidates, MAX_LEAVES)
 
         def _metrics() -> list:
             sec = (_extract_section(report, "Data") or
                    _extract_section(report, "Statistics") or report)
-            lbls, vals, units = _extract_metrics(sec, max_items=MAX_LEAVES)
+            lbls, vals, units = _extract_metrics(sec, max_items=MAX_LEAVES + 2)
             if len(lbls) < 2:
-                lbls, vals, units = _extract_metrics(report, max_items=MAX_LEAVES)
-            return [_clean(f"{l}: {v:g}{u}") for l, v, u in zip(lbls, vals, units)]
+                lbls, vals, units = _extract_metrics(report, max_items=MAX_LEAVES + 2)
+            candidates = [_clean(f"{l}: {v:g}{u}") for l, v, u in zip(lbls, vals, units)]
+            return _dedup(candidates, min(MAX_LEAVES, 3))
 
         def _trends() -> list:
             TREND_WORDS = (
@@ -781,18 +881,18 @@ def mindmap_chart(report: str, topic: str, headings: list = None) -> bytes:
             counts: dict = {}
             for w in re.findall(rf"(?i)({TREND_WORDS})", body):
                 counts[w.title()] = counts.get(w.title(), 0) + 1
-            out = [_clean(t)[:28]
-                   for t, _ in sorted(counts.items(), key=lambda x: -x[1])
-                   ][:MAX_LEAVES]
-            return out
+            candidates = [
+                _clean(t)[:28]
+                for t, _ in sorted(counts.items(), key=lambda x: -x[1])
+            ]
+            return _dedup(candidates, MAX_LEAVES)
 
         # ── Build branches ────────────────────────────────────
-        # (label, leaves, color, hub_x, hub_y)
         BRANCH_DEFS = [
-            ("Key Findings",  _findings,     "#2563eb",  0.0,  3.2),
-            ("Technologies",  _technologies, "#059669",  4.5,  0.0),
-            ("Key Metrics",   _metrics,      "#d97706",  0.0, -3.2),
-            ("Trends",        _trends,       "#7c3aed", -4.5,  0.0),
+            ("Key Findings",  _findings,     "#2563eb",  0.0,  2.8),
+            ("Technologies",  _technologies, "#059669",  3.5,  0.0),
+            ("Key Metrics",   _metrics,      "#d97706",  0.0, -2.8),
+            ("Trends",        _trends,       "#7c3aed", -3.5,  0.0),
         ]
         branches = [
             (lbl, fn(), col, bx, by)
@@ -803,87 +903,128 @@ def mindmap_chart(report: str, topic: str, headings: list = None) -> bytes:
         fig, ax = plt.subplots(figsize=(FIG_W, FIG_H))
         fig.patch.set_facecolor(LIGHT_BG)
         ax.set_facecolor(LIGHT_BG)
-        ax.set_xlim(-7.5, 7.5)
-        ax.set_ylim(-5.8,  5.8)
         ax.axis("off")
 
+        bounds = [-1.9, 1.9, -0.75, 0.75]  # xmin, xmax, ymin, ymax
+
+        def _expand_bounds(x0: float, y0: float, w: float, h: float):
+            bounds[0] = min(bounds[0], x0)
+            bounds[1] = max(bounds[1], x0 + w)
+            bounds[2] = min(bounds[2], y0)
+            bounds[3] = max(bounds[3], y0 + h)
+
         # ── Center node ───────────────────────────────────────
-        t_words = _clean(topic[:35]).split()
-        mid     = max(1, len(t_words) // 2)
-        center_label = (
-            " ".join(t_words[:mid]) + "\n" + " ".join(t_words[mid:])
-            if len(t_words) > 3 else _clean(topic[:35])
-        )
+        center_label = _wrap(topic[:40], width=18, max_lines=2)
+        cw, ch = 3.2, 1.25
         ax.add_patch(mpatches.FancyBboxPatch(
-            (-1.8, -0.65), 3.6, 1.3,
-            boxstyle="round,pad=0.15",
+            (-cw / 2, -ch / 2), cw, ch,
+            boxstyle="round,pad=0.14",
             facecolor="#1d4ed8", edgecolor="#93c5fd",
-            linewidth=3.0, zorder=6))
+            linewidth=2.8, zorder=6))
         ax.text(0, 0, center_label, ha="center", va="center",
                 fontsize=FONT_CENTER, fontweight="bold",
                 color="white", zorder=7, multialignment="center")
 
         # ── Draw each branch ──────────────────────────────────
+        char_w = 0.125 * (FONT_LEAF / 9.5)
+        line_h = 0.38 * (FONT_LEAF / 9.5)
+
         for branch_label, leaves, color, bx, by in branches:
             if not leaves:
                 continue
 
-            # Spoke from center → hub
-            ax.plot([0, bx * 0.52], [0, by * 0.52],
-                    color=color, lw=2.5, alpha=0.5, zorder=2)
-            ax.plot([bx * 0.52, bx * 0.82], [by * 0.52, by * 0.82],
-                    color=color, lw=2.5, alpha=0.5, zorder=2)
+            ax.plot([0, bx * 0.85], [0, by * 0.85],
+                    color=color, lw=2.4, alpha=0.5, zorder=2)
 
-            # Hub node
+            hub_w, hub_h = 2.2, 0.65
             ax.add_patch(mpatches.FancyBboxPatch(
-                (bx - 1.2, by - 0.325), 2.4, 0.65,
+                (bx - hub_w / 2, by - hub_h / 2), hub_w, hub_h,
                 boxstyle="round,pad=0.1",
                 facecolor=color, edgecolor="white",
                 linewidth=2.0, zorder=4))
             ax.text(bx, by, branch_label, ha="center", va="center",
                     fontsize=FONT_HUB, fontweight="bold",
                     color="white", zorder=5)
+            _expand_bounds(bx - hub_w / 2 - 0.15, by - hub_h / 2 - 0.15, hub_w + 0.3, hub_h + 0.3)
 
-            # Leaf positions: horizontal spread (top/bottom) or vertical (sides)
-            n  = len(leaves)
-            if bx == 0:   # top / bottom branch → spread horizontally
-                spread = min(5.5, n * 1.6)
-                lxs = np.linspace(bx - spread, bx + spread, n)
-                lys = [by + (1.8 if by > 0 else -1.8)] * n
-            else:          # left / right branch → spread vertically
-                spread = min(3.2, n * 1.0)
-                lxs = [bx + (2.2 if bx > 0 else -2.2)] * n
-                lys = np.linspace(by - spread, by + spread, n)
+            n = len(leaves)
+            wrapped = [_wrap(leaf) for leaf in leaves]
+            boxes = []
+            for disp in wrapped:
+                lines_list = disp.split("\n")
+                max_len = max(len(l) for l in lines_list)
+                lw_box = max(1.9, max_len * char_w + 0.35)
+                lh_box = 0.36 + len(lines_list) * line_h
+                boxes.append((disp, lw_box, lh_box))
 
-            for lx, ly, leaf in zip(lxs, lys, leaves):
-                ax.plot([bx, lx], [by, ly],
-                        color=color, lw=1.2, alpha=0.4, zorder=1)
+            if bx == 0:
+                # Top / bottom branch: compute non-overlapping horizontal + staggered vertical positions
+                out_y = 1.0 if by > 0 else -1.0
+                max_w = max(b[1] for b in boxes)
+                max_h = max(b[2] for b in boxes)
+                if n == 3:
+                    step_x = max(2.8, max_w * 0.88 + 0.45)
+                    xs = [-step_x, 0.0, step_x]
+                    side_y = by + out_y * (0.95 + max_h / 2)
+                    mid_y = side_y + out_y * (max_h + 0.55)
+                    stagger_y = [side_y, mid_y, side_y]
+                elif n == 2:
+                    step_x = max(2.0, max_w / 2 + 0.4)
+                    xs = [-step_x, step_x]
+                    y_pos = by + out_y * (1.1 + max_h / 2)
+                    stagger_y = [y_pos, y_pos]
+                else:
+                    xs = [0.0]
+                    stagger_y = [by + out_y * (1.15 + max_h / 2)]
 
-                disp       = _wrap(leaf)
-                lines_cnt  = len(disp.split("\n"))
-                max_len    = max(len(l) for l in disp.split("\n"))
-                lw_box     = max(1.6, max_len * 0.115)
-                lh_box     = 0.42 + (lines_cnt - 1) * 0.34
+                for lx, ly, (disp, lw_box, lh_box) in zip(xs, stagger_y, boxes):
+                    ax.plot([bx, lx], [by, ly], color=color, lw=1.3, alpha=0.45, zorder=1)
+                    x0 = lx - lw_box / 2
+                    y0 = ly - lh_box / 2
+                    ax.add_patch(mpatches.FancyBboxPatch(
+                        (x0, y0), lw_box, lh_box,
+                        boxstyle="round,pad=0.08",
+                        facecolor=color, edgecolor="white",
+                        linewidth=1.0, alpha=0.9, zorder=3))
+                    ax.text(lx, ly, disp, ha="center", va="center",
+                            fontsize=FONT_LEAF, color="white", fontweight="bold",
+                            zorder=4, multialignment="center")
+                    _expand_bounds(x0 - 0.14, y0 - 0.14, lw_box + 0.28, lh_box + 0.28)
+            else:
+                # Left / right branch: anchor outward from hub so boxes never collide with hub
+                lys = np.linspace(-2.0, 2.0, n) if n > 1 else [0.0]
+                out_dir = 1.0 if bx > 0 else -1.0
+                anchor_x = bx + out_dir * 1.75
+                for ly, (disp, lw_box, lh_box) in zip(lys, boxes):
+                    ax.plot([bx + out_dir * (hub_w / 2), anchor_x], [by, ly],
+                            color=color, lw=1.3, alpha=0.45, zorder=1)
+                    if out_dir > 0:
+                        x0 = anchor_x
+                        tx = anchor_x + 0.18
+                        ha = "left"
+                    else:
+                        x0 = anchor_x - lw_box
+                        tx = anchor_x - 0.18
+                        ha = "right"
+                    y0 = ly - lh_box / 2
+                    ax.add_patch(mpatches.FancyBboxPatch(
+                        (x0, y0), lw_box, lh_box,
+                        boxstyle="round,pad=0.08",
+                        facecolor=color, edgecolor="white",
+                        linewidth=1.0, alpha=0.9, zorder=3))
+                    ax.text(tx, ly, disp, ha=ha, va="center",
+                            fontsize=FONT_LEAF, color="white", fontweight="bold",
+                            zorder=4, multialignment="center")
+                    _expand_bounds(x0 - 0.12, y0 - 0.12, lw_box + 0.24, lh_box + 0.24)
 
-                ax.add_patch(mpatches.FancyBboxPatch(
-                    (lx - lw_box / 2, ly - lh_box / 2), lw_box, lh_box,
-                    boxstyle="round,pad=0.07",
-                    facecolor=color, edgecolor="white",
-                    linewidth=1.0, alpha=0.88, zorder=3))
-                ax.text(lx, ly, disp, ha="center", va="center",
-                        fontsize=FONT_LEAF, color="white", fontweight="bold",
-                        zorder=4, multialignment="center")
-
-        # ── Labels ────────────────────────────────────────────
+        ax.set_xlim(bounds[0] - 0.45, bounds[1] + 0.45)
+        ax.set_ylim(bounds[2] - 0.45, bounds[3] + 0.65)
         ax.set_title(
             f"Concept Map: {_clean(topic[:60])}",
             fontsize=FONT_TITLE, fontweight="bold",
-            color="#1e293b", pad=22)
-        ax.text(0, -5.3,
-                "Key concepts, findings, metrics and trends extracted from the report",
-                ha="center", fontsize=10, color="#64748b", style="italic")
+            color="#1e293b", pad=16)
 
-        plt.tight_layout(pad=0.8)
+        fig.subplots_adjust(left=0.02, right=0.98, top=0.93, bottom=0.02)
         return _save_buf(fig, plt)
 
     except Exception as e:
@@ -935,36 +1076,50 @@ def choose_visual(section_heading: str, section_body: str,
     sig = _content_signals(section_body)
     h   = section_heading.lower()
 
-    if sig["has_timeline"]:
-        data = conclusion_chart(report, topic)
-        if data:
-            return "conclusion_chart", data
+    if any(kw in h for kw in ("summary", "overview", "executive", "introduction")):
+        if sig["has_metrics"]:
+            data = kpi_scorecard(report, topic)
+            if data:
+                return "kpi_scorecard", data
 
-    if sig["has_comparison"] and sig["has_metrics"]:
-        data = analysis_chart(report, topic)
+    if "finding" in h and sig["has_rankings"]:
+        data = findings_chart(report, topic)
         if data:
-            return "analysis_chart", data
+            return "findings_chart", data
+
+    if "analysis" in h:
+        if sig["has_comparison"] or sig["has_metrics"]:
+            data = analysis_chart(report, topic)
+            if data:
+                return "analysis_chart", data
+
+    if any(kw in h for kw in ("data", "statistic")) and sig["has_metrics"]:
+        data = stats_chart(report, topic)
+        if data:
+            return "stats_chart", data
+
+    if any(kw in h for kw in ("conclusion", "future", "outlook")):
+        if sig["has_timeline"]:
+            data = conclusion_chart(report, topic)
+            if data:
+                return "conclusion_chart", data
 
     if sig["has_rankings"]:
         data = findings_chart(report, topic)
         if data:
             return "findings_chart", data
 
-    if sig["has_metrics"] and sig["metric_count"] <= 4 and any(
-        kw in h for kw in ("summary", "overview", "executive", "introduction")
-    ):
-        data = kpi_scorecard(report, topic)
+    if sig["has_comparison"] and sig["has_metrics"]:
+        data = analysis_chart(report, topic)
         if data:
-            return "kpi_scorecard", data
+            return "analysis_chart", data
 
     if sig["has_metrics"] and sig["metric_count"] >= 2:
         data = stats_chart(report, topic)
         if data:
             return "stats_chart", data
 
-    if sig["has_categories"] and any(
-        kw in h for kw in ("conclusion", "recommendation", "future", "outlook")
-    ):
+    if sig["has_timeline"]:
         data = conclusion_chart(report, topic)
         if data:
             return "conclusion_chart", data
