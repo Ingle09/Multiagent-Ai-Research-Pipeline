@@ -2,7 +2,9 @@
 // api.ts — HTTP client for the FastAPI backend
 // ============================================================
 
-const BASE = "/api";
+// Render builds the static frontend with VITE_API_URL set to the deployed API.
+ // Local development keeps using Vite's /api proxy.
+const BASE = (import.meta.env.VITE_API_URL ?? "").replace(/\/+$/, "") || "/api";
 
 export interface Session {
   session_id: string;
