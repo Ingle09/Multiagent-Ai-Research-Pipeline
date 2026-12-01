@@ -30,9 +30,15 @@ from shared_memory import MEMORY_FILE
 app = FastAPI(title="AI Research Pipeline API", version="1.0.0")
 
 # ── CORS: allow the TypeScript dev server ────────────────────
+# Keep local development origins and add the explicitly configured deployed UI.
+_frontend_origin = os.getenv("FRONTEND_ORIGIN", "").strip().rstrip("/")
+_allowed_origins = ["http://localhost:5173", "http://localhost:3000"]
+if _frontend_origin and _frontend_origin not in _allowed_origins:
+    _allowed_origins.append(_frontend_origin)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
